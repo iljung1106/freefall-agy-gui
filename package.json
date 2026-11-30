@@ -1,0 +1,58 @@
+{
+  "name": "freefall-agy-gui",
+  "version": "0.2.0",
+  "license": "MIT",
+  "private": true,
+  "description": "Local dual-panel GUI for the official Google Antigravity CLI (agy): pure ConPTY terminal, read-only transcript/image viewer, folder-grouped sessions, and auto-resume",
+  "homepage": "https://github.com/iljung1106/freefall-agy-gui#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/iljung1106/freefall-agy-gui.git"
+  },
+  "keywords": [
+    "antigravity",
+    "agy",
+    "gemini",
+    "terminal",
+    "xterm",
+    "conpty",
+    "gui",
+    "developer-tools"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c cyan,magenta \"tsx watch server/index.ts\" \"vite --configLoader native\"",
+    "build": "vite build --configLoader native && tsc -p tsconfig.server.json",
+    "start": "node dist-server/index.js",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit"
+  },
+  "dependencies": {
+    "@lydell/node-pty": "^1.1.0",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-web-links": "^0.11.0",
+    "@xterm/xterm": "^5.5.0",
+    "chokidar": "^4.0.3",
+    "express": "^4.21.2",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.5.14",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}
