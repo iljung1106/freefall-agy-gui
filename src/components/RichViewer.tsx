@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -8,8 +8,13 @@ import {
   Check,
   FileText,
   ArrowDown,
+  History,
 } from 'lucide-react';
 import type { ArtifactItem, ConversationDetail, ParsedStep } from '../types';
+
+const REMARK_PLUGINS = [remarkGfm];
+const INITIAL_RENDER_BLOCKS = 36;
+const LOAD_MORE_STEP = 36;
 
 interface RichViewerProps {
   detail: ConversationDetail | null;
@@ -529,7 +534,7 @@ const AnswerView: React.FC<{
         {turn.content && (
           <div className="markdown-body">
             <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
+              remarkPlugins={REMARK_PLUGINS}
               urlTransform={safeUrlTransform}
               components={markdownComponents}
             >
@@ -623,8 +628,21 @@ export const RichViewer: React.FC<RichViewerProps> = React.memo(
       content: string;
     } | null>(null);
     const [autoScroll, setAutoScroll] = useState(true);
+    const [renderLimit, setRenderLimit] = useState(INITIAL_RENDER_BLOCKS);
     const scrollRef = useRef<HTMLDivElement | null>(null);
     const lastScrolledKeyRef = useRef('');
+    const autoScrollRef = useRef(true);
+    autoScrollRef.current = autoScroll;
+    const scrollRafRef = useRef<number | null>(null);
+    const scrollAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
+
+    const activeConvId = detail?.conversationId ?? null;
+    useEffect(() => {
+      setRenderLimit(INITIAL_RENDER_BLOCKS);
+      setAutoScroll(true);
+      lastScrolledKeyRef.current = '';
+      scrollAnchorRef.current = null;
+    }, [activeConvId]);
 
     const allBlocks = useMemo(() => {
       if (!detail) return [];
@@ -635,6 +653,32 @@ export const RichViewer: React.FC<RichViewerProps> = React.memo(
       if (!hideWork) return allBlocks;
       return allBlocks.filter((b) => b.kind !== 'work');
     }, [allBlocks, hideWork]);
+
+    const hiddenCount = Math.max(0, visibleBlocks.length - renderLimit);
+    const renderedBlocks = useMemo(
+      () => (hiddenCount > 0 ? visibleBlocks.slice(-renderLimit) : visibleBlocks),
+      [visibleBlocks, hiddenCount, renderLimit]
+    );
+
+    const handleLoadMore = (all = false) => {
+      const el = scrollRef.current;
+      if (el) {
+        scrollAnchorRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
+      }
+      setAutoScroll(false);
+      setRenderLimit((prev) => (all ? visibleBlocks.length : prev + LOAD_MORE_STEP));
+    };
+
+    useLayoutEffect(() => {
+      const anchor = scrollAnchorRef.current;
+      const el = scrollRef.current;
+      if (!anchor || !el) return;
+      scrollAnchorRef.current = null;
+      const delta = el.scrollHeight - anchor.prevHeight;
+      if (delta > 0) {
+        el.scrollTop = anchor.prevTop + delta;
+      }
+    }, [renderedBlocks.length]);
 
     const messageCount = useMemo(
       () => allBlocks.filter((b) => b.kind === 'user' || b.kind === 'answer').length,
@@ -671,17 +715,32 @@ export const RichViewer: React.FC<RichViewerProps> = React.memo(
       if (contentKey === lastScrolledKeyRef.current) return;
       lastScrolledKeyRef.current = contentKey;
       requestAnimationFrame(() => {
-        if (scrollRef.current) {
+        if (scrollRef.current && autoScrollRef.current) {
           scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
         }
       });
     }, [contentKey, tab, autoScroll]);
 
+    useEffect(() => {
+      return () => {
+        if (scrollRafRef.current !== null) {
+          cancelAnimationFrame(scrollRafRef.current);
+        }
+      };
+    }, []);
+
     const handleScroll = () => {
-      const el = scrollRef.current;
-      if (!el) return;
-      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      setAutoScroll(distanceFromBottom < 90);
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        const el = scrollRef.current;
+        if (!el) return;
+        const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        const nextAuto = distanceFromBottom < 90;
+        if (nextAuto !== autoScrollRef.current) {
+          setAutoScroll(nextAuto);
+        }
+      });
     };
 
     const openArtifact = async (art: ArtifactItem) => {
@@ -780,7 +839,29 @@ export const RichViewer: React.FC<RichViewerProps> = React.memo(
                       </header>
                     )}
 
-                    {visibleBlocks.map((block) => {
+                    {hiddenCount > 0 && (
+                      <div className="load-older-bar">
+                        <button
+                          className="load-older-btn"
+                          onClick={() => handleLoadMore(false)}
+                        >
+                          <History size={13} />
+                          <span className="tabular">
+                            이전 대화 {hiddenCount}개 중 +{Math.min(LOAD_MORE_STEP, hiddenCount)}개 더 보기
+                          </span>
+                        </button>
+                        {hiddenCount > LOAD_MORE_STEP && (
+                          <button
+                            className="load-older-btn subtle"
+                            onClick={() => handleLoadMore(true)}
+                          >
+                            전체 보기
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {renderedBlocks.map((block) => {
                       if (block.kind === 'user') {
                         return (
                           <UserTurnView
@@ -903,7 +984,7 @@ export const RichViewer: React.FC<RichViewerProps> = React.memo(
                 {selectedArtifact && (
                   <div className="artifact-preview markdown-body">
                     <ReactMarkdown
-                      remarkPlugins={[remarkGfm]}
+                      remarkPlugins={REMARK_PLUGINS}
                       urlTransform={safeUrlTransform}
                       components={{
                         a: ({ href, children }) => {

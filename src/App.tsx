@@ -534,24 +534,24 @@ export const App: React.FC = () => {
     [sendWs]
   );
 
-  // Sidebar click: view conversation (switch to matching folder tab if already open)
+  // Sidebar click: view conversation (switch to matching folder tab if already open;
+  // never overwrite an unrelated tab's binding when previewing another folder's conversation)
   const handleSidebarSelectConv = useCallback(
     (conv: ConversationSummary) => {
       const matchingTab = conv.workspacePath
         ? sessionsRef.current.find((s) => sameFolder(s.cwd, conv.workspacePath))
         : undefined;
-      const targetTabId = matchingTab?.id ?? activeSessionIdRef.current;
       if (matchingTab && matchingTab.id !== activeSessionIdRef.current) {
         setActiveSessionId(matchingTab.id);
         sendWs({ type: 'state:setActiveTab', sessionId: matchingTab.id });
       }
-      if (targetTabId) {
-        setTabConvMap((prev) => ({ ...prev, [targetTabId]: conv.id }));
+      if (matchingTab) {
+        setTabConvMap((prev) => ({ ...prev, [matchingTab.id]: conv.id }));
       }
       lastDetailSigRef.current = '';
       sendWs({
         type: 'transcript:subscribe',
-        sessionId: targetTabId ?? undefined,
+        sessionId: matchingTab?.id,
         conversationId: conv.id,
         workspaceCwd: conv.workspacePath ?? matchingTab?.cwd,
       });

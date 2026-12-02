@@ -61,6 +61,24 @@ function extractUserRequest(rawContent: string): string {
 }
 
 const IMG_EXT_PATTERN = '(?:png|jpe?g|gif|webp|svg|bmp|avif)';
+const HAS_IMG_EXT_RE = new RegExp(`\\.${IMG_EXT_PATTERN}\\b`, 'i');
+
+const MAX_TOOL_OUTPUT_CHARS = 2600;
+const MAX_TOOL_ARG_STR_CHARS = 1600;
+
+function trimToolArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (typeof v === 'string' && v.length > MAX_TOOL_ARG_STR_CHARS) {
+      out[k] = `${v.slice(0, MAX_TOOL_ARG_STR_CHARS)}\n… (${v.length.toLocaleString()}자 중 일부 생략)`;
+    } else if (Array.isArray(v) && v.length > 30) {
+      out[k] = [...v.slice(0, 30), `… (+${v.length - 30} items)`];
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
 
 const IMAGE_PATH_REGEXES = [
   new RegExp(`!\\[[^\\]]*\\]\\(([^)\\r\\n]+\\.${IMG_EXT_PATTERN})\\)`, 'gi'),
@@ -105,7 +123,7 @@ function tryResolveExistingImage(candidate: string, baseDirs: string[]): string 
 }
 
 function extractExistingImages(text: string, baseDirs: string[]): string[] {
-  if (!text) return [];
+  if (!text || !HAS_IMG_EXT_RE.test(text)) return [];
   const found = new Set<string>();
 
   for (const regex of IMAGE_PATH_REGEXES) {
@@ -195,7 +213,7 @@ function parseEntryLine(
   const userText =
     normalizedType === 'USER_INPUT' && content ? extractUserRequest(content) : undefined;
 
-  const toolCalls: ToolCallItem[] | undefined = Array.isArray(entry.tool_calls)
+  const rawToolCalls: ToolCallItem[] | undefined = Array.isArray(entry.tool_calls)
     ? entry.tool_calls
         .filter((tc) => typeof tc?.name === 'string')
         .map((tc) => ({
@@ -231,12 +249,37 @@ function parseEntryLine(
     }
   }
 
+  const toolCallsJson =
+    rawToolCalls && rawToolCalls.length > 0 ? JSON.stringify(rawToolCalls) : '';
+
   const imageCandidates = [
     ...mediaImages,
     ...(userText ? extractExistingImages(userText, baseDirs) : []),
     ...(content ? extractExistingImages(content, baseDirs) : []),
-    ...(toolCalls ? extractExistingImages(JSON.stringify(toolCalls), baseDirs) : []),
+    ...(toolCallsJson ? extractExistingImages(toolCallsJson, baseDirs) : []),
   ];
+
+  // Trim oversized TOOL_OUTPUT and tool call string arguments AFTER image extraction
+  // so WebSocket payloads and browser RAM stay compact on long coding sessions.
+  const toolCalls: ToolCallItem[] | undefined = rawToolCalls
+    ? rawToolCalls.map((tc) => ({
+        name: tc.name,
+        args: trimToolArgs(tc.args),
+      }))
+    : undefined;
+
+  let storedContent = normalizedType === 'USER_INPUT' ? undefined : content;
+  let wasTruncated =
+    Array.isArray(entry.truncated_fields) && entry.truncated_fields.length > 0;
+
+  if (
+    normalizedType === 'TOOL_OUTPUT' &&
+    storedContent &&
+    storedContent.length > MAX_TOOL_OUTPUT_CHARS
+  ) {
+    storedContent = `${storedContent.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n… (${storedContent.length.toLocaleString()}자 중 일부 생략)`;
+    wasTruncated = true;
+  }
 
   return {
     stepIndex: entry.step_index ?? fallbackIndex,
@@ -246,13 +289,13 @@ function parseEntryLine(
     createdAt: entry.created_at ?? '',
     model: entry.model,
     userText,
-    content: normalizedType === 'USER_INPUT' ? undefined : content,
+    content: storedContent,
     thinking:
       typeof entry.thinking === 'string' && entry.thinking.trim()
         ? entry.thinking.trim()
         : undefined,
     toolCalls: toolCalls && toolCalls.length > 0 ? toolCalls : undefined,
-    truncated: Array.isArray(entry.truncated_fields) && entry.truncated_fields.length > 0,
+    truncated: wasTruncated,
     tokens:
       normalizedType === 'PLANNER_RESPONSE'
         ? {
@@ -572,11 +615,37 @@ function detectWorkspaceFromTranscript(transcriptPath: string, fileSize: number)
 interface SummaryCacheEntry {
   mtimeMs: number;
   size: number;
+  countedBytes: number;
+  lineCount: number;
+  convDirMtimeMs: number;
+  hasArtifacts: boolean;
   mappedWorkspace?: string;
   summary: ConversationSummary | null;
 }
 
 const summaryCache = new Map<string, SummaryCacheEntry>();
+
+function countNewlinesRange(filePath: string, startOffset: number, totalSize: number): number {
+  if (totalSize <= startOffset) return 0;
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.allocUnsafe(Math.min(65536, totalSize - startOffset));
+  let offset = startOffset;
+  let nl = 0;
+  try {
+    while (offset < totalSize) {
+      const toRead = Math.min(buf.length, totalSize - offset);
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+      if (bytesRead <= 0) break;
+      for (let i = 0; i < bytesRead; i++) {
+        if (buf[i] === 10) nl++;
+      }
+      offset += bytesRead;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return nl;
+}
 
 function summarizeConversation(
   brainDir: string,
@@ -602,10 +671,62 @@ function summarizeConversation(
     return cached.summary;
   }
 
+  // Fast incremental refresh when an already-known conversation simply grew
+  if (cached && stat.size >= cached.countedBytes) {
+    if (cached.summary === null) {
+      // Subagent log remains a subagent log
+      cached.mtimeMs = stat.mtimeMs;
+      cached.size = stat.size;
+      cached.countedBytes = stat.size;
+      cached.mappedWorkspace = mappedWorkspace;
+      return null;
+    }
+
+    const addedLines = countNewlinesRange(transcriptPath, cached.countedBytes, stat.size);
+    const totalLines = cached.lineCount + addedLines;
+
+    let convDirMtimeMs = cached.convDirMtimeMs;
+    let hasArtifacts = cached.hasArtifacts;
+    try {
+      const nextDirMtime = fs.statSync(path.join(brainDir, conversationId)).mtimeMs;
+      if (nextDirMtime !== convDirMtimeMs) {
+        convDirMtimeMs = nextDirMtime;
+        hasArtifacts = scanConversationArtifacts(brainDir, conversationId).length > 0;
+      }
+    } catch {
+      // ignore
+    }
+
+    const workspacePath =
+      mappedWorkspace ||
+      cached.summary.workspacePath ||
+      detectWorkspaceFromTranscript(transcriptPath, stat.size);
+
+    const updated: ConversationSummary = {
+      ...cached.summary,
+      updatedAt: stat.mtime.toISOString(),
+      stepCount: Math.max(1, totalLines),
+      hasArtifacts,
+      workspacePath,
+    };
+
+    summaryCache.set(conversationId, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      countedBytes: stat.size,
+      lineCount: totalLines,
+      convDirMtimeMs,
+      hasArtifacts,
+      mappedWorkspace,
+      summary: updated,
+    });
+    return updated;
+  }
+
   let title = conversationId.slice(0, 8);
   let createdAt = stat.birthtime.toISOString();
   let model: string | undefined;
-  let stepCount = 0;
+  let lineCount = 0;
   let isSubagent = false;
   let sawFirstEntry = false;
 
@@ -647,31 +768,28 @@ function summarizeConversation(
       summaryCache.set(conversationId, {
         mtimeMs: stat.mtimeMs,
         size: stat.size,
+        countedBytes: stat.size,
+        lineCount: 0,
+        convDirMtimeMs: 0,
+        hasArtifacts: false,
         mappedWorkspace,
         summary: null,
       });
       return null;
     }
 
-    const countFd = fs.openSync(transcriptPath, 'r');
-    const countBuf = Buffer.allocUnsafe(65536);
-    let nl = 0;
-    let bytesRead = 0;
-    try {
-      while ((bytesRead = fs.readSync(countFd, countBuf, 0, countBuf.length, null)) > 0) {
-        for (let i = 0; i < bytesRead; i++) {
-          if (countBuf[i] === 10) nl++;
-        }
-      }
-    } finally {
-      fs.closeSync(countFd);
-    }
-    stepCount = Math.max(1, nl);
+    lineCount = countNewlinesRange(transcriptPath, 0, stat.size);
   } catch {
     // fallback
   }
 
-  const artifacts = scanConversationArtifacts(brainDir, conversationId);
+  let convDirMtimeMs = 0;
+  try {
+    convDirMtimeMs = fs.statSync(path.join(brainDir, conversationId)).mtimeMs;
+  } catch {
+    // ignore
+  }
+  const hasArtifacts = scanConversationArtifacts(brainDir, conversationId).length > 0;
   const workspacePath =
     mappedWorkspace || detectWorkspaceFromTranscript(transcriptPath, stat.size);
 
@@ -680,15 +798,19 @@ function summarizeConversation(
     title,
     updatedAt: stat.mtime.toISOString(),
     createdAt,
-    stepCount,
+    stepCount: Math.max(1, lineCount),
     model,
-    hasArtifacts: artifacts.length > 0,
+    hasArtifacts,
     workspacePath,
   };
 
   summaryCache.set(conversationId, {
     mtimeMs: stat.mtimeMs,
     size: stat.size,
+    countedBytes: stat.size,
+    lineCount,
+    convDirMtimeMs,
+    hasArtifacts,
     mappedWorkspace,
     summary,
   });
@@ -763,8 +885,8 @@ export class TranscriptWatcher extends EventEmitter {
 
   start(): void {
     if (this.pollTimer) return;
-    this.pollTimer = setInterval(() => this.pollConversations(), 2000);
-    this.activeStatTimer = setInterval(() => this.checkActiveTranscriptStat(), 350);
+    this.pollTimer = setInterval(() => this.pollConversations(), 4000);
+    this.activeStatTimer = setInterval(() => this.checkActiveTranscriptStat(), 500);
     this.pollConversations();
   }
 

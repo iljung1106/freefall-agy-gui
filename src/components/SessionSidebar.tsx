@@ -106,12 +106,16 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(
         return g;
       };
 
-      // 1. Register all open workspace tabs first
-      for (const s of sessions) {
+      // 1. Register all open workspace tabs first (preserving stable tab strip order)
+      const tabOrder = new Map<string, number>();
+      sessions.forEach((s, idx) => {
         const g = ensureFolder(s.cwd);
         g.isOpenTab = true;
+        if (!tabOrder.has(g.key)) {
+          tabOrder.set(g.key, idx);
+        }
         if (s.id === activeSession?.id) g.isActiveTab = true;
-      }
+      });
 
       // 2. Register recent folders
       for (const dir of recentFolders) {
@@ -129,14 +133,19 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(
         }
       }
 
+      // Keep folder order stable on click: open tabs stay in tab-bar order,
+      // closed folders stay sorted by latest activity (never jumping on selection).
       const groups = Array.from(groupMap.values())
         .filter((g) => g.isOpenTab || g.conversations.length > 0)
         .sort((a, b) => {
-          if (a.isActiveTab !== b.isActiveTab) return a.isActiveTab ? -1 : 1;
           if (a.isOpenTab !== b.isOpenTab) return a.isOpenTab ? -1 : 1;
+          if (a.isOpenTab && b.isOpenTab) {
+            return (tabOrder.get(a.key) ?? 0) - (tabOrder.get(b.key) ?? 0);
+          }
           const aTime = a.conversations[0]?.updatedAt ?? '';
           const bTime = b.conversations[0]?.updatedAt ?? '';
-          return bTime.localeCompare(aTime);
+          if (aTime !== bTime) return bTime.localeCompare(aTime);
+          return a.label.localeCompare(b.label);
         });
 
       return { folderGroups: groups, ungrouped: rest };
@@ -146,7 +155,34 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(
       setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
     };
 
-    const resumedId = activeSession?.resumeConversationId;
+    // Map EVERY running terminal session to its connected conversation
+    const connectedByConvId = useMemo(() => {
+      const map = new Map<string, PtySessionInfo>();
+      // 1. Explicit `agy --resume <id>` sessions
+      for (const s of sessions) {
+        if (s.running && s.resumeConversationId) {
+          map.set(s.resumeConversationId, s);
+        }
+      }
+      // 2. Fresh `agy` sessions (no --resume): match newest conversation created/updated after tab start in same folder
+      for (const s of sessions) {
+        if (!s.running || !s.autoLaunchAgy || s.resumeConversationId) continue;
+        const tabStartedMs = new Date(s.createdAt).getTime();
+        const sKey = normKey(s.cwd);
+        const candidate = conversations.find((c) => {
+          if (map.has(c.id)) return false;
+          if (!c.workspacePath || normKey(c.workspacePath) !== sKey) return false;
+          const convTimeMs = new Date(c.updatedAt || c.createdAt).getTime();
+          return Number.isFinite(tabStartedMs) && Number.isFinite(convTimeMs)
+            ? convTimeMs >= tabStartedMs - 15_000
+            : false;
+        });
+        if (candidate) {
+          map.set(candidate.id, s);
+        }
+      }
+      return map;
+    }, [sessions, conversations]);
 
     return (
       <aside className="session-sidebar" aria-label="폴더별 agy 세션 목록">
@@ -226,7 +262,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(
                     ) : (
                       group.conversations.map((conv) => {
                         const isSelected = conv.id === activeConvId;
-                        const isResumed = conv.id === resumedId;
+                        const connectedSess = connectedByConvId.get(conv.id);
                         return (
                           <div
                             key={conv.id}
@@ -243,7 +279,16 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(
                                 <span>{formatRelative(conv.updatedAt)}</span>
                                 <span>·</span>
                                 <span>{conv.stepCount}스텝</span>
-                                {isResumed && <span className="resumed-tag">연결됨</span>}
+                                {connectedSess && (
+                                  <span
+                                    className="resumed-tag"
+                                    title={`터미널 탭 연결됨: ${connectedSess.name}${
+                                      connectedSess.pid ? ` (PID ${connectedSess.pid})` : ''
+                                    }`}
+                                  >
+                                    연결됨
+                                  </span>
+                                )}
                               </div>
                             </button>
                             <button
@@ -286,6 +331,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(
                 <div className="sidebar-session-list">
                   {ungrouped.map((conv) => {
                     const isSelected = conv.id === activeConvId;
+                    const connectedSess = connectedByConvId.get(conv.id);
                     return (
                       <div
                         key={conv.id}
@@ -302,6 +348,16 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(
                             <span>{formatRelative(conv.updatedAt)}</span>
                             <span>·</span>
                             <span>{conv.stepCount}스텝</span>
+                            {connectedSess && (
+                              <span
+                                className="resumed-tag"
+                                title={`터미널 탭 연결됨: ${connectedSess.name}${
+                                  connectedSess.pid ? ` (PID ${connectedSess.pid})` : ''
+                                }`}
+                              >
+                                연결됨
+                              </span>
+                            )}
                           </div>
                         </button>
                         <button

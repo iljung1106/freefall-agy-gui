@@ -118,7 +118,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(
         lineHeight: 1.15,
         letterSpacing: 0,
         fontFamily: '"Cascadia Mono", Consolas, "Courier New", monospace',
-        scrollback: 10000,
+        scrollback: 5000,
         windowsPty: isWindows
           ? {
               backend: 'conpty',

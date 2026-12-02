@@ -135,13 +135,11 @@ export class StateStore {
     const tab = this.state.tabs.find((t) => t.id === tabId);
     if (tab) {
       tab.conversationId = conversationId;
-      if (cwd) tab.cwd = path.resolve(cwd);
     }
-    if (conversationId !== 'auto') {
-      const targetCwd = cwd ?? tab?.cwd;
-      if (targetCwd) {
-        this.state.convWorkspaceMap[conversationId] = path.resolve(targetCwd);
-      }
+    // Only persist convWorkspaceMap when an explicit workspace cwd is known
+    // (never overwrite a tab's cwd or teleport an ungrouped conversation into an unrelated tab).
+    if (conversationId !== 'auto' && cwd) {
+      this.state.convWorkspaceMap[conversationId] = path.resolve(cwd);
     }
     this.save();
   }

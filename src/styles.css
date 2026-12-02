@@ -878,6 +878,45 @@ a:focus-visible {
 /* Grouped Intermediate Work Steps (Quiet single-row summary) */
 .work-group {
   margin: 4px 0 6px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 38px;
+}
+
+.load-older-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 8px 0 18px;
+}
+
+.load-older-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-chrome);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease);
+}
+.load-older-btn:hover {
+  background: var(--bg-control);
+  color: var(--text-primary);
+}
+.load-older-btn.subtle {
+  background: transparent;
+  border-color: var(--hairline);
+  color: var(--text-muted);
+}
+.load-older-btn.subtle:hover {
+  color: var(--text-primary);
+  border-color: var(--hairline-strong);
 }
 
 .work-group-toggle {

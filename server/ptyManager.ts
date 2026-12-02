@@ -26,6 +26,8 @@ interface ManagedSession {
   cwd: string;
   ptyProcess: pty.IPty | null;
   scrollback: string;
+  pendingOutput: string;
+  flushTimer: NodeJS.Timeout | null;
   autoLaunchAgy: boolean;
   resumeConversationId?: string;
   lastExitCode?: number;
@@ -122,7 +124,27 @@ export class PtyManager extends EventEmitter {
     return this.sessions.get(sessionId)?.scrollback ?? '';
   }
 
+  private flushOutput(session: ManagedSession): void {
+    if (session.flushTimer) {
+      clearTimeout(session.flushTimer);
+      session.flushTimer = null;
+    }
+    if (!session.pendingOutput) return;
+    const chunk = session.pendingOutput;
+    session.pendingOutput = '';
+    this.emit('data', { sessionId: session.id, data: chunk });
+  }
+
+  private clearPendingOutput(session: ManagedSession): void {
+    if (session.flushTimer) {
+      clearTimeout(session.flushTimer);
+      session.flushTimer = null;
+    }
+    session.pendingOutput = '';
+  }
+
   private spawnInto(session: ManagedSession): void {
+    this.clearPendingOutput(session);
     if (session.ptyProcess) {
       const old = session.ptyProcess;
       session.ptyProcess = null;
@@ -191,11 +213,19 @@ export class PtyManager extends EventEmitter {
       if (session.scrollback.length > MAX_SCROLLBACK_CHARS) {
         session.scrollback = session.scrollback.slice(-MAX_SCROLLBACK_CHARS);
       }
-      this.emit('data', { sessionId: session.id, data });
+      session.pendingOutput += data;
+      if (session.pendingOutput.length >= 16384) {
+        this.flushOutput(session);
+      } else if (!session.flushTimer) {
+        session.flushTimer = setTimeout(() => {
+          this.flushOutput(session);
+        }, 16);
+      }
     });
 
     proc.onExit(({ exitCode }) => {
       if (session.ptyProcess === proc) {
+        this.flushOutput(session);
         session.ptyProcess = null;
         session.lastExitCode = exitCode;
         this.emit('sessions', this.listSessions());
@@ -234,6 +264,8 @@ export class PtyManager extends EventEmitter {
       cwd: targetCwd,
       ptyProcess: null,
       scrollback: '',
+      pendingOutput: '',
+      flushTimer: null,
       autoLaunchAgy: Boolean(options?.autoLaunchAgy || safeResume),
       resumeConversationId: safeResume,
       cols: options?.cols && options.cols > 10 ? options.cols : 100,
@@ -302,6 +334,7 @@ export class PtyManager extends EventEmitter {
   closeSession(sessionId: string): boolean {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
+    this.clearPendingOutput(session);
     if (session.ptyProcess) {
       try {
         session.ptyProcess.kill();
@@ -339,6 +372,7 @@ export class PtyManager extends EventEmitter {
 
   killAll(): void {
     for (const session of this.sessions.values()) {
+      this.clearPendingOutput(session);
       if (session.ptyProcess) {
         try {
           session.ptyProcess.kill();
