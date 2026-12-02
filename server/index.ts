@@ -334,7 +334,7 @@ const wss = new WebSocketServer({
 });
 
 interface ClientState {
-  subscribedId: string | 'auto';
+  subscribedId: string | 'auto' | 'new';
   lastPushedConvId: string | null;
 }
 const clients = new Map<WebSocket, ClientState>();
@@ -347,7 +347,7 @@ function sendJson(ws: WebSocket, payload: unknown): void {
 
 function getEffectiveWatchedId(): string | null {
   for (const state of clients.values()) {
-    if (state.subscribedId && state.subscribedId !== 'auto') {
+    if (state.subscribedId && state.subscribedId !== 'auto' && state.subscribedId !== 'new') {
       return state.subscribedId;
     }
   }
@@ -613,6 +613,18 @@ wss.on('connection', (ws) => {
       if (!state) return;
       if (typeof msg.workspaceCwd === 'string' && msg.workspaceCwd.trim()) {
         activeWorkspaceCwd = msg.workspaceCwd.trim();
+      }
+      if (msg.conversationId === 'new') {
+        state.subscribedId = 'new';
+        state.lastPushedConvId = null;
+        if (typeof msg.sessionId === 'string') {
+          stateStore.bindConversation(
+            msg.sessionId,
+            'auto',
+            typeof msg.workspaceCwd === 'string' ? msg.workspaceCwd : undefined
+          );
+        }
+        return;
       }
       if (typeof msg.sessionId === 'string') {
         stateStore.bindConversation(

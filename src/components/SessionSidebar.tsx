@@ -272,8 +272,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(
                             <button
                               className="sidebar-session-main"
                               onClick={() => onSelectConversation(conv)}
-                              onDoubleClick={() => onResumeConversation(conv)}
-                              title={`${conv.title}\n클릭: 대화 보기 · 더블클릭: 터미널에서 agy --resume 실행`}
+                              title={`${conv.title}\n클릭: 대화 열기 & 터미널에서 agy --resume 실행`}
                             >
                               <div className="sidebar-session-title">{conv.title}</div>
                               <div className="sidebar-session-meta tabular">
@@ -341,8 +340,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(
                         <button
                           className="sidebar-session-main"
                           onClick={() => onSelectConversation(conv)}
-                          onDoubleClick={() => onResumeConversation(conv)}
-                          title={`${conv.title}\n클릭: 대화 보기 · 더블클릭: 현재 탭에서 agy --resume 실행`}
+                          title={`${conv.title}\n클릭: 대화 열기 & 현재 탭에서 agy --resume 실행`}
                         >
                           <div className="sidebar-session-title">{conv.title}</div>
                           <div className="sidebar-session-meta tabular">

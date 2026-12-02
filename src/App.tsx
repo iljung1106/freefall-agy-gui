@@ -87,7 +87,7 @@ export const App: React.FC = () => {
   const [defaultCwd, setDefaultCwd] = useState('');
   const [sessions, setSessions] = useState<PtySessionInfo[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [tabConvMap, setTabConvMap] = useState<Record<string, string | 'auto'>>({});
+  const [tabConvMap, setTabConvMap] = useState<Record<string, string | 'auto' | 'new'>>({});
   const [recentFolders, setRecentFolders] = useState<string[]>([]);
   const [settings, setSettings] = useState<PersistedSettings>({
     autoResumeOnStart: true,
@@ -239,7 +239,14 @@ export const App: React.FC = () => {
           typeof msg.sessionId === 'string' &&
           typeof msg.conversationId === 'string'
         ) {
-          setTabConvMap((prev) => ({ ...prev, [msg.sessionId as string]: msg.conversationId as string }));
+          tabConvMapRef.current = {
+            ...tabConvMapRef.current,
+            [msg.sessionId]: msg.conversationId,
+          };
+          setTabConvMap((prev) => ({
+            ...prev,
+            [msg.sessionId as string]: msg.conversationId as string,
+          }));
           if (msg.sessionId === activeSessionIdRef.current) {
             lastDetailSigRef.current = '';
             ws.send(
@@ -327,19 +334,35 @@ export const App: React.FC = () => {
           if (Array.isArray(msg.recentFolders)) {
             setRecentFolders(msg.recentFolders as string[]);
           }
-          const convTarget = created.resumeConversationId ?? 'auto';
+          const convTarget: string | 'auto' | 'new' = created.resumeConversationId
+            ? created.resumeConversationId
+            : created.autoLaunchAgy
+              ? 'new'
+              : 'auto';
+          const resolvedTarget =
+            created.resumeConversationId || created.autoLaunchAgy
+              ? convTarget
+              : (tabConvMapRef.current[created.id] ?? convTarget);
+          tabConvMapRef.current = {
+            ...tabConvMapRef.current,
+            [created.id]: resolvedTarget,
+          };
           setTabConvMap((prev) => ({
             ...prev,
-            [created.id]: prev[created.id] ?? convTarget,
+            [created.id]: resolvedTarget,
           }));
           if (!msg.silentSelect) {
+            activeSessionIdRef.current = created.id;
             setActiveSessionId(created.id);
             lastDetailSigRef.current = '';
+            if (resolvedTarget === 'new') {
+              setDetail(null);
+            }
             ws.send(
               JSON.stringify({
                 type: 'transcript:subscribe',
                 sessionId: created.id,
-                conversationId: convTarget,
+                conversationId: resolvedTarget,
                 workspaceCwd: created.cwd,
               })
             );
@@ -357,6 +380,10 @@ export const App: React.FC = () => {
             setConversations(list);
           }
         } else if (msg.type === 'transcript:data') {
+          const curSid = activeSessionIdRef.current;
+          if (curSid && tabConvMapRef.current[curSid] === 'new') {
+            return;
+          }
           const incoming = msg as unknown as ConversationDetail;
           const sig = getDetailSig(incoming);
           if (sig !== lastDetailSigRef.current) {
@@ -477,6 +504,9 @@ export const App: React.FC = () => {
       const target = sessionsRef.current.find((s) => s.id === sessionId);
       const boundConv = tabConvMapRef.current[sessionId] ?? 'auto';
       lastDetailSigRef.current = '';
+      if (boundConv === 'new') {
+        setDetail(null);
+      }
       sendWs({
         type: 'transcript:subscribe',
         sessionId,
@@ -532,6 +562,18 @@ export const App: React.FC = () => {
         handleCreateSession(cwd, autoLaunchAgy);
         return;
       }
+      if (autoLaunchAgy) {
+        tabConvMapRef.current = { ...tabConvMapRef.current, [id]: 'new' };
+        setTabConvMap((prev) => ({ ...prev, [id]: 'new' }));
+        lastDetailSigRef.current = '';
+        setDetail(null);
+        sendWs({
+          type: 'transcript:subscribe',
+          sessionId: id,
+          conversationId: 'new',
+          workspaceCwd: cwd,
+        });
+      }
       sendWs({
         type: 'pty:restart',
         sessionId: id,
@@ -546,13 +588,17 @@ export const App: React.FC = () => {
   );
 
   const handleSelectConv = useCallback(
-    (convId: string | 'auto') => {
+    (convId: string | 'auto' | 'new') => {
       const sid = activeSessionIdRef.current;
       if (sid) {
+        tabConvMapRef.current = { ...tabConvMapRef.current, [sid]: convId };
         setTabConvMap((prev) => ({ ...prev, [sid]: convId }));
       }
       const activeSess = sessionsRef.current.find((s) => s.id === sid);
       lastDetailSigRef.current = '';
+      if (convId === 'new') {
+        setDetail(null);
+      }
       sendWs({
         type: 'transcript:subscribe',
         sessionId: sid ?? undefined,
@@ -563,32 +609,81 @@ export const App: React.FC = () => {
     [sendWs]
   );
 
-  // Sidebar click: view conversation (switch to matching folder tab if already open;
-  // never overwrite an unrelated tab's binding when previewing another folder's conversation)
+  // Sidebar click: open conversation AND immediately launch/resume `agy --resume <id>`
+  // (if a tab is already actively running this exact conversation, switch to it without restarting)
   const handleSidebarSelectConv = useCallback(
     (conv: ConversationSummary) => {
+      const targetCwd =
+        conv.workspacePath ||
+        sessionsRef.current.find((s) => s.id === activeSessionIdRef.current)?.cwd ||
+        defaultCwd;
+      const alreadyRunningTab = sessionsRef.current.find(
+        (s) =>
+          s.running &&
+          (s.resumeConversationId === conv.id || s.boundConversationId === conv.id)
+      );
+
+      if (alreadyRunningTab) {
+        if (alreadyRunningTab.id !== activeSessionIdRef.current) {
+          activeSessionIdRef.current = alreadyRunningTab.id;
+          setActiveSessionId(alreadyRunningTab.id);
+          sendWs({ type: 'state:setActiveTab', sessionId: alreadyRunningTab.id });
+        }
+        tabConvMapRef.current = { ...tabConvMapRef.current, [alreadyRunningTab.id]: conv.id };
+        setTabConvMap((prev) => ({ ...prev, [alreadyRunningTab.id]: conv.id }));
+        lastDetailSigRef.current = '';
+        sendWs({
+          type: 'transcript:subscribe',
+          sessionId: alreadyRunningTab.id,
+          conversationId: conv.id,
+          workspaceCwd: conv.workspacePath ?? alreadyRunningTab.cwd,
+        });
+        return;
+      }
+
       const matchingTab = conv.workspacePath
         ? sessionsRef.current.find((s) => sameFolder(s.cwd, conv.workspacePath))
-        : undefined;
-      if (matchingTab && matchingTab.id !== activeSessionIdRef.current) {
+        : sessionsRef.current.find((s) => s.id === activeSessionIdRef.current);
+
+      const { cols, rows } = estimateTermSize(matchingTab?.id);
+
+      if (matchingTab) {
+        activeSessionIdRef.current = matchingTab.id;
         setActiveSessionId(matchingTab.id);
         sendWs({ type: 'state:setActiveTab', sessionId: matchingTab.id });
-      }
-      if (matchingTab) {
+        tabConvMapRef.current = { ...tabConvMapRef.current, [matchingTab.id]: conv.id };
         setTabConvMap((prev) => ({ ...prev, [matchingTab.id]: conv.id }));
+        lastDetailSigRef.current = '';
+        sendWs({
+          type: 'transcript:subscribe',
+          sessionId: matchingTab.id,
+          conversationId: conv.id,
+          workspaceCwd: matchingTab.cwd,
+        });
+        sendWs({
+          type: 'pty:restart',
+          sessionId: matchingTab.id,
+          cwd: matchingTab.cwd,
+          autoLaunchAgy: true,
+          resumeConversationId: conv.id,
+          cols,
+          rows,
+        });
+      } else {
+        sendWs({
+          type: 'pty:create',
+          cwd: targetCwd,
+          autoLaunchAgy: true,
+          resumeConversationId: conv.id,
+          cols,
+          rows,
+        });
       }
-      lastDetailSigRef.current = '';
-      sendWs({
-        type: 'transcript:subscribe',
-        sessionId: matchingTab?.id,
-        conversationId: conv.id,
-        workspaceCwd: conv.workspacePath ?? matchingTab?.cwd,
-      });
     },
-    [sendWs]
+    [sendWs, defaultCwd, estimateTermSize]
   );
 
-  // Sidebar play / double-click: resume this conversation inside its folder tab via `agy --resume <id>`
+  // Sidebar play: force-resume this conversation inside its folder tab via `agy --resume <id>`
   const handleResumeConversation = useCallback(
     (conv: ConversationSummary) => {
       const targetCwd = conv.workspacePath || sessionsRef.current.find((s) => s.id === activeSessionIdRef.current)?.cwd || defaultCwd;
@@ -632,21 +727,24 @@ export const App: React.FC = () => {
     [sendWs, defaultCwd, estimateTermSize]
   );
 
-  // Sidebar "+ 새 대화" in a folder: launch fresh `agy` in that folder tab
+  // Sidebar "+ 새 대화" in a folder: switch left viewer to empty chat & launch fresh `agy`
   const handleNewChatInFolder = useCallback(
     (cwd: string) => {
       const matchingTab = sessionsRef.current.find((s) => sameFolder(s.cwd, cwd));
       const { cols, rows } = estimateTermSize(matchingTab?.id);
 
+      lastDetailSigRef.current = '';
+      setDetail(null);
+
       if (matchingTab) {
         setActiveSessionId(matchingTab.id);
         sendWs({ type: 'state:setActiveTab', sessionId: matchingTab.id });
-        setTabConvMap((prev) => ({ ...prev, [matchingTab.id]: 'auto' }));
-        lastDetailSigRef.current = '';
+        tabConvMapRef.current = { ...tabConvMapRef.current, [matchingTab.id]: 'new' };
+        setTabConvMap((prev) => ({ ...prev, [matchingTab.id]: 'new' }));
         sendWs({
           type: 'transcript:subscribe',
           sessionId: matchingTab.id,
-          conversationId: 'auto',
+          conversationId: 'new',
           workspaceCwd: matchingTab.cwd,
         });
         sendWs({
@@ -789,6 +887,8 @@ export const App: React.FC = () => {
               <RichViewer
                 detail={detail}
                 conversationTitle={activeTitle}
+                isNewChat={selectedConvId === 'new'}
+                activeFolderName={activeSession?.name}
                 getLivePreview={getLivePreview}
                 onOpenImage={openImage}
                 onRevealPath={revealPath}

@@ -19,6 +19,8 @@ const LOAD_MORE_STEP = 36;
 interface RichViewerProps {
   detail: ConversationDetail | null;
   conversationTitle?: string;
+  isNewChat?: boolean;
+  activeFolderName?: string;
   getLivePreview: () => string;
   onOpenImage: (src: string, title: string, filePath?: string) => void;
   onRevealPath: (filePath: string) => void;
@@ -619,7 +621,15 @@ const LiveStreamPreview: React.FC<{
 });
 
 export const RichViewer: React.FC<RichViewerProps> = React.memo(
-  ({ detail, conversationTitle, getLivePreview, onOpenImage, onRevealPath }) => {
+  ({
+    detail,
+    conversationTitle,
+    isNewChat,
+    activeFolderName,
+    getLivePreview,
+    onOpenImage,
+    onRevealPath,
+  }) => {
     const [tab, setTab] = useState<ViewerTab>('chat');
     const [showThinking, setShowThinking] = useState(false);
     const [hideWork, setHideWork] = useState(false);
@@ -640,9 +650,13 @@ export const RichViewer: React.FC<RichViewerProps> = React.memo(
     useEffect(() => {
       setRenderLimit(INITIAL_RENDER_BLOCKS);
       setAutoScroll(true);
+      setSelectedArtifact(null);
+      if (isNewChat) {
+        setTab('chat');
+      }
       lastScrolledKeyRef.current = '';
       scrollAnchorRef.current = null;
-    }, [activeConvId]);
+    }, [activeConvId, isNewChat]);
 
     const allBlocks = useMemo(() => {
       if (!detail) return [];
@@ -813,11 +827,25 @@ export const RichViewer: React.FC<RichViewerProps> = React.memo(
               <div className="reading-column">
                 {!detail || visibleBlocks.length === 0 ? (
                   <div className="empty-state">
-                    <h1>대화를 시작해 보세요</h1>
+                    <h1>{isNewChat ? '새 대화' : '대화를 시작해 보세요'}</h1>
                     <p>
-                      오른쪽 터미널에서 <code>agy</code>를 실행하고 메시지를 입력하면, 로컬{' '}
-                      <code>transcript.jsonl</code>을 읽어 마크다운·코드·이미지를 실시간으로
-                      정리해 보여줍니다.
+                      {isNewChat ? (
+                        <>
+                          오른쪽 터미널
+                          {activeFolderName ? (
+                            <>
+                              (<code>{activeFolderName}</code>)
+                            </>
+                          ) : null}
+                          에서 첫 메시지를 입력하면 이 화면에 대화가 실시간으로 표시됩니다.
+                        </>
+                      ) : (
+                        <>
+                          오른쪽 터미널에서 <code>agy</code>를 실행하고 메시지를 입력하면, 로컬{' '}
+                          <code>transcript.jsonl</code>을 읽어 마크다운·코드·이미지를 실시간으로
+                          정리해 보여줍니다.
+                        </>
+                      )}
                     </p>
                   </div>
                 ) : (

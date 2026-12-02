@@ -19,13 +19,13 @@ interface TopBarProps {
   sidebarOpen: boolean;
   activeSession: PtySessionInfo | null;
   conversations: ConversationSummary[];
-  selectedConvId: string | 'auto';
+  selectedConvId: string | 'auto' | 'new';
   activeConvId: string | null;
   tokenStats: TokenStats | null;
   layoutMode: LayoutMode;
   onToggleSidebar: () => void;
   onToggleTheme: () => void;
-  onSelectConv: (id: string | 'auto') => void;
+  onSelectConv: (id: string | 'auto' | 'new') => void;
   onLayoutChange: (mode: LayoutMode) => void;
   onRestartSession: (cwd: string, autoLaunchAgy: boolean) => void;
 }
@@ -104,6 +104,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               <option value="auto">
                 최신 대화 자동 추적{activeConvId ? ` · ${activeConvId.slice(0, 6)}` : ''}
               </option>
+              {selectedConvId === 'new' && (
+                <option value="new">새 대화 (첫 메시지 대기 중)</option>
+              )}
               {conversations.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.title} ({c.stepCount})
