@@ -75,6 +75,8 @@ export const App: React.FC = () => {
   const liveReadersRef = useRef<Map<string, () => string>>(new Map());
   const pendingOutputsRef = useRef<Map<string, string[]>>(new Map());
   const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 84, rows: 32 });
+  const hasMeasuredSizeRef = useRef(false);
+  const sessionSizesRef = useRef<Map<string, { cols: number; rows: number }>>(new Map());
   const restoredOnceRef = useRef(false);
   const persistedStateRef = useRef<PersistedStatePayload | null>(null);
   const lastDetailSigRef = useRef('');
@@ -133,15 +135,24 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const estimateTermSize = useCallback(() => {
+  const estimateTermSize = useCallback((targetSessionId?: string) => {
+    if (targetSessionId) {
+      const exact = sessionSizesRef.current.get(targetSessionId);
+      if (exact) return exact;
+    }
+    if (hasMeasuredSizeRef.current) {
+      return lastSizeRef.current;
+    }
     const rightEl = rightSlotRef.current;
+    // Conservative fallback before the first xterm FitAddon measurement so we never
+    // overestimate rows (which causes inline TUI redraws to overflow into scrollback).
     const cols =
       rightEl && rightEl.clientWidth > 120
-        ? Math.max(40, Math.floor((rightEl.clientWidth - 28) / 8.4))
+        ? Math.max(40, Math.floor((rightEl.clientWidth - 36) / 8.8))
         : lastSizeRef.current.cols;
     const rows =
       rightEl && rightEl.clientHeight > 120
-        ? Math.max(12, Math.floor((rightEl.clientHeight - 62) / 17))
+        ? Math.max(12, Math.floor((rightEl.clientHeight - 76) / 19))
         : lastSizeRef.current.rows;
     return { cols, rows };
   }, []);
@@ -223,6 +234,23 @@ export const App: React.FC = () => {
           }
         } else if (msg.type === 'state:settings' && msg.settings) {
           setSettings(msg.settings as PersistedSettings);
+        } else if (
+          msg.type === 'state:tabBound' &&
+          typeof msg.sessionId === 'string' &&
+          typeof msg.conversationId === 'string'
+        ) {
+          setTabConvMap((prev) => ({ ...prev, [msg.sessionId as string]: msg.conversationId as string }));
+          if (msg.sessionId === activeSessionIdRef.current) {
+            lastDetailSigRef.current = '';
+            ws.send(
+              JSON.stringify({
+                type: 'transcript:subscribe',
+                sessionId: msg.sessionId,
+                conversationId: msg.conversationId,
+                workspaceCwd: typeof msg.cwd === 'string' ? msg.cwd : undefined,
+              })
+            );
+          }
         } else if (msg.type === 'pty:reset' && typeof msg.sessionId === 'string') {
           pendingOutputsRef.current.delete(msg.sessionId);
           resetsRef.current.get(msg.sessionId)?.();
@@ -486,6 +514,7 @@ export const App: React.FC = () => {
     (sessionId: string) => {
       sendWs({ type: 'pty:close', sessionId });
       pendingOutputsRef.current.delete(sessionId);
+      sessionSizesRef.current.delete(sessionId);
       setTabConvMap((prev) => {
         const next = { ...prev };
         delete next[sessionId];
@@ -498,7 +527,7 @@ export const App: React.FC = () => {
   const handleRestartActiveSession = useCallback(
     (cwd: string, autoLaunchAgy: boolean) => {
       const id = activeSessionIdRef.current;
-      const { cols, rows } = estimateTermSize();
+      const { cols, rows } = estimateTermSize(id ?? undefined);
       if (!id) {
         handleCreateSession(cwd, autoLaunchAgy);
         return;
@@ -567,7 +596,7 @@ export const App: React.FC = () => {
         ? sessionsRef.current.find((s) => sameFolder(s.cwd, conv.workspacePath))
         : sessionsRef.current.find((s) => s.id === activeSessionIdRef.current);
 
-      const { cols, rows } = estimateTermSize();
+      const { cols, rows } = estimateTermSize(matchingTab?.id);
 
       if (matchingTab) {
         setActiveSessionId(matchingTab.id);
@@ -607,7 +636,7 @@ export const App: React.FC = () => {
   const handleNewChatInFolder = useCallback(
     (cwd: string) => {
       const matchingTab = sessionsRef.current.find((s) => sameFolder(s.cwd, cwd));
-      const { cols, rows } = estimateTermSize();
+      const { cols, rows } = estimateTermSize(matchingTab?.id);
 
       if (matchingTab) {
         setActiveSessionId(matchingTab.id);
@@ -651,7 +680,9 @@ export const App: React.FC = () => {
 
   const handleResize = useCallback(
     (sessionId: string, cols: number, rows: number) => {
+      hasMeasuredSizeRef.current = true;
       lastSizeRef.current = { cols, rows };
+      sessionSizesRef.current.set(sessionId, { cols, rows });
       sendWs({ type: 'pty:resize', sessionId, cols, rows });
     },
     [sendWs]

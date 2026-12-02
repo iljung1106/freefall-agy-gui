@@ -18,6 +18,7 @@ import {
   TranscriptWatcher,
   type TranscriptDelta,
 } from './transcriptWatcher.js';
+import type { ConversationSummary } from './types.js';
 import { StateStore } from './stateStore.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -89,6 +90,12 @@ app.use('/api', localOriginGuard);
 const stateStore = new StateStore();
 const ptyManager = new PtyManager(DEFAULT_CWD);
 let activeWorkspaceCwd = DEFAULT_CWD;
+
+// Seed known conversation IDs at startup so only newly created conversations are auto-bound
+// to running fresh `agy` folder tabs.
+const knownConvIds = new Set<string>(
+  listConversations(BRAIN_DIR, 200, (id) => stateStore.getMappedWorkspace(id)).map((c) => c.id)
+);
 
 const transcriptWatcher = new TranscriptWatcher(
   BRAIN_DIR,
@@ -373,9 +380,44 @@ ptyManager.on('sessions', (sessions: PtySessionInfo[]) => {
   }
 });
 
+function autoBindNewConversations(conversations: ConversationSummary[]): void {
+  const activeTabId = stateStore.getState().activeTabId;
+
+  for (const conv of conversations) {
+    const isNewlySeen = !knownConvIds.has(conv.id);
+    knownConvIds.add(conv.id);
+
+    if (!isNewlySeen) continue;
+    if (stateStore.getMappedWorkspace(conv.id)) continue;
+
+    const convCreatedMs = new Date(conv.createdAt || conv.updatedAt).getTime();
+    const matched = ptyManager.findFreshSessionForNewConversation(
+      Number.isFinite(convCreatedMs) ? convCreatedMs : Date.now(),
+      activeTabId,
+      conv.workspacePath
+    );
+
+    if (matched) {
+      stateStore.bindConversation(matched.id, conv.id, matched.cwd);
+      ptyManager.bindConversation(matched.id, conv.id);
+      conv.workspacePath = matched.cwd;
+
+      for (const client of clients.keys()) {
+        sendJson(client, {
+          type: 'state:tabBound',
+          sessionId: matched.id,
+          conversationId: conv.id,
+          cwd: matched.cwd,
+        });
+      }
+    }
+  }
+}
+
 transcriptWatcher.on(
   'conversations',
-  (payload: { conversations: unknown[]; activeLatestId: string | null }) => {
+  (payload: { conversations: ConversationSummary[]; activeLatestId: string | null }) => {
+    autoBindNewConversations(payload.conversations);
     for (const [ws, state] of clients.entries()) {
       sendJson(ws, { type: 'conversations:list', ...payload });
       if (

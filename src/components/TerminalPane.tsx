@@ -90,6 +90,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(
     const fitRef = useRef<FitAddon | null>(null);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const lastOutputAtRef = useRef<number>(0);
+    const lastSentSizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
 
     const [dragging, setDragging] = useState(false);
     const [uploading, setUploading] = useState(false);
@@ -117,7 +118,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(
         fontSize: 14,
         lineHeight: 1.15,
         letterSpacing: 0,
-        fontFamily: '"Cascadia Mono", Consolas, "Courier New", monospace',
+        fontFamily:
+          '"SF Mono", "JetBrains Mono", Menlo, "Cascadia Mono", Consolas, "Courier New", monospace',
         scrollback: 5000,
         windowsPty: isWindows
           ? {
@@ -136,23 +138,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(
 
       termRef.current = term;
       fitRef.current = fitAddon;
+      lastSentSizeRef.current = { cols: 0, rows: 0 };
 
-      let lastCols = 0;
-      let lastRows = 0;
       let resizeTimer: number | null = null;
       let disposed = false;
 
-      const doFit = () => {
+      const doFit = (force = false) => {
         if (disposed || !el.clientWidth || !el.clientHeight) return;
         try {
           fitAddon.fit();
           if (
             term.cols > 10 &&
             term.rows > 4 &&
-            (term.cols !== lastCols || term.rows !== lastRows)
+            (force ||
+              term.cols !== lastSentSizeRef.current.cols ||
+              term.rows !== lastSentSizeRef.current.rows)
           ) {
-            lastCols = term.cols;
-            lastRows = term.rows;
+            lastSentSizeRef.current = { cols: term.cols, rows: term.rows };
             onResizeRef.current(sessionId, term.cols, term.rows);
           }
         } catch {
@@ -162,11 +164,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(
 
       const scheduleFit = () => {
         if (resizeTimer !== null) window.clearTimeout(resizeTimer);
-        resizeTimer = window.setTimeout(doFit, 60);
+        resizeTimer = window.setTimeout(() => doFit(false), 60);
       };
 
+      // Fit synchronously BEFORE registering writer so buffered scrollback replays
+      // into the real viewport dimensions instead of xterm's default 80x24.
+      doFit(false);
+
       const initialFit = () => {
-        requestAnimationFrame(() => doFit());
+        requestAnimationFrame(() => doFit(false));
       };
 
       if (document.fonts && document.fonts.ready) {
@@ -179,14 +185,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(
         onSendInputRef.current(sessionId, data);
       });
 
-      // Standard Windows Terminal / VS Code keyboard copy & paste behavior
+      // Standard Windows Terminal / macOS / VS Code keyboard copy & paste behavior
       term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
         if (ev.type !== 'keydown') return true;
         const mod = ev.ctrlKey || ev.metaKey;
         const key = ev.key.toLowerCase();
 
+        // Cmd+C on macOS: copy selection only (never send ^C interrupt)
+        if (ev.metaKey && !ev.ctrlKey && key === 'c') {
+          if (term.hasSelection()) {
+            const sel = term.getSelection();
+            if (sel) {
+              void navigator.clipboard.writeText(sel);
+              term.clearSelection();
+            }
+          }
+          return false;
+        }
+
         // Ctrl+C with selection -> copy; without selection -> send ^C interrupt
-        if (mod && key === 'c') {
+        if (ev.ctrlKey && key === 'c') {
           if (ev.shiftKey || term.hasSelection()) {
             const sel = term.getSelection();
             if (sel) {
@@ -198,7 +216,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(
           return true;
         }
 
-        // Ctrl+V -> let browser native paste event fire (intercepted in capture phase)
+        // Ctrl+V / Cmd+V -> let browser native paste event fire (intercepted in capture phase)
         // Ctrl+Shift+V -> explicitly read clipboard (handles both image & text)
         if (mod && key === 'v') {
           if (ev.shiftKey) {
@@ -218,7 +236,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(
 
       onRegisterReset(sessionId, () => {
         lastOutputAtRef.current = 0;
+        lastSentSizeRef.current = { cols: 0, rows: 0 };
         term.reset();
+        // Force-sync real xterm cols/rows to the freshly restarted PTY so TUI redraws never overflow
+        doFit(true);
+        requestAnimationFrame(() => doFit(false));
       });
 
       onRegisterLiveReader(sessionId, () => {
@@ -263,7 +285,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(
             fitRef.current?.fit();
             const t = termRef.current;
             if (t && t.cols > 10 && t.rows > 4) {
-              onResizeRef.current(sessionId, t.cols, t.rows);
+              if (
+                t.cols !== lastSentSizeRef.current.cols ||
+                t.rows !== lastSentSizeRef.current.rows
+              ) {
+                lastSentSizeRef.current = { cols: t.cols, rows: t.rows };
+                onResizeRef.current(sessionId, t.cols, t.rows);
+              }
               t.focus();
             }
           } catch {
@@ -285,8 +313,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(
         termRef.current.options.fontSize = fontSize;
         try {
           fitRef.current.fit();
-          if (termRef.current.cols > 10 && termRef.current.rows > 4) {
-            onResizeRef.current(sessionId, termRef.current.cols, termRef.current.rows);
+          const t = termRef.current;
+          if (
+            t.cols > 10 &&
+            t.rows > 4 &&
+            (t.cols !== lastSentSizeRef.current.cols ||
+              t.rows !== lastSentSizeRef.current.rows)
+          ) {
+            lastSentSizeRef.current = { cols: t.cols, rows: t.rows };
+            onResizeRef.current(sessionId, t.cols, t.rows);
           }
         } catch {
           // ignore

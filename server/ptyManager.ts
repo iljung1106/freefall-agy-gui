@@ -14,6 +14,7 @@ export interface PtySessionInfo {
   exitCode?: number;
   autoLaunchAgy: boolean;
   resumeConversationId?: string;
+  boundConversationId?: string;
   cols: number;
   rows: number;
   createdAt: string;
@@ -30,6 +31,8 @@ interface ManagedSession {
   flushTimer: NodeJS.Timeout | null;
   autoLaunchAgy: boolean;
   resumeConversationId?: string;
+  boundConversationId?: string;
+  lastInputAtMs?: number;
   lastExitCode?: number;
   cols: number;
   rows: number;
@@ -95,6 +98,7 @@ export class PtyManager extends EventEmitter {
       exitCode: s.lastExitCode,
       autoLaunchAgy: s.autoLaunchAgy,
       resumeConversationId: s.resumeConversationId,
+      boundConversationId: s.boundConversationId,
       cols: s.cols,
       rows: s.rows,
       createdAt: s.createdAt,
@@ -181,6 +185,13 @@ export class PtyManager extends EventEmitter {
         env[k] = v;
       }
     }
+    // Strip outer terminal emulator identifiers so agy talks standard xterm-256color to xterm.js
+    delete env.TERM_PROGRAM;
+    delete env.TERM_PROGRAM_VERSION;
+    delete env.ITERM_SESSION_ID;
+    delete env.WT_SESSION;
+    delete env.KITTY_WINDOW_ID;
+    delete env.GHOSTTY_RESOURCES_DIR;
     env.COLORTERM = env.COLORTERM || 'truecolor';
 
     let proc: pty.IPty;
@@ -268,6 +279,7 @@ export class PtyManager extends EventEmitter {
       flushTimer: null,
       autoLaunchAgy: Boolean(options?.autoLaunchAgy || safeResume),
       resumeConversationId: safeResume,
+      boundConversationId: safeResume,
       cols: options?.cols && options.cols > 10 ? options.cols : 100,
       rows: options?.rows && options.rows > 4 ? options.rows : 30,
       createdAt: new Date().toISOString(),
@@ -324,11 +336,58 @@ export class PtyManager extends EventEmitter {
     } else if (session.resumeConversationId) {
       session.autoLaunchAgy = true;
     }
+    session.boundConversationId = session.resumeConversationId;
+    session.lastInputAtMs = undefined;
+    session.createdAt = new Date().toISOString();
     if (options?.cols && options.cols > 10) session.cols = options.cols;
     if (options?.rows && options.rows > 4) session.rows = options.rows;
 
     this.spawnInto(session);
     return this.toInfo(session);
+  }
+
+  bindConversation(sessionId: string, conversationId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.boundConversationId === conversationId) return;
+    session.boundConversationId = conversationId;
+    this.emit('sessions', this.listSessions());
+  }
+
+  findFreshSessionForNewConversation(
+    convCreatedMs: number,
+    preferredSessionId?: string | null,
+    detectedWorkspace?: string
+  ): PtySessionInfo | null {
+    const norm = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
+    const candidates = Array.from(this.sessions.values()).filter((s) => {
+      if (!s.ptyProcess || !s.autoLaunchAgy || s.resumeConversationId || s.boundConversationId) {
+        return false;
+      }
+      const startedMs = new Date(s.createdAt).getTime();
+      return Number.isFinite(startedMs) && convCreatedMs >= startedMs - 10_000;
+    });
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return this.toInfo(candidates[0]);
+
+    if (detectedWorkspace) {
+      const targetKey = norm(detectedWorkspace);
+      const byPath = candidates.find((s) => norm(s.cwd) === targetKey);
+      if (byPath) return this.toInfo(byPath);
+    }
+
+    // Prefer the fresh session that most recently received user keyboard input
+    const withInput = candidates
+      .filter((s) => typeof s.lastInputAtMs === 'number')
+      .sort((a, b) => (b.lastInputAtMs ?? 0) - (a.lastInputAtMs ?? 0));
+    if (withInput.length > 0) return this.toInfo(withInput[0]);
+
+    if (preferredSessionId) {
+      const active = candidates.find((s) => s.id === preferredSessionId);
+      if (active) return this.toInfo(active);
+    }
+
+    candidates.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return this.toInfo(candidates[0]);
   }
 
   closeSession(sessionId: string): boolean {
@@ -351,6 +410,10 @@ export class PtyManager extends EventEmitter {
   write(sessionId: string, data: string): void {
     const session = this.sessions.get(sessionId);
     if (session?.ptyProcess) {
+      // Track actual user input (ignore automatic terminal query responses like DA/OSC replies)
+      if (data && !data.startsWith('\x1b[') && !data.startsWith('\x1b]')) {
+        session.lastInputAtMs = Date.now();
+      }
       session.ptyProcess.write(data);
     }
   }
@@ -359,6 +422,7 @@ export class PtyManager extends EventEmitter {
     if (cols < 10 || rows < 4) return;
     const session = this.sessions.get(sessionId);
     if (!session) return;
+    if (session.cols === cols && session.rows === rows) return;
     session.cols = cols;
     session.rows = rows;
     if (session.ptyProcess) {

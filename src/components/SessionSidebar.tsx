@@ -158,10 +158,11 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(
     // Map EVERY running terminal session to its connected conversation
     const connectedByConvId = useMemo(() => {
       const map = new Map<string, PtySessionInfo>();
-      // 1. Explicit `agy --resume <id>` sessions
+      // 1. Explicit `agy --resume <id>` or auto-bound sessions
       for (const s of sessions) {
-        if (s.running && s.resumeConversationId) {
-          map.set(s.resumeConversationId, s);
+        const linkedId = s.resumeConversationId || s.boundConversationId;
+        if (s.running && linkedId) {
+          map.set(linkedId, s);
         }
       }
       // 2. Fresh `agy` sessions (no --resume): match newest conversation created/updated after tab start in same folder

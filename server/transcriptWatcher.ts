@@ -86,6 +86,10 @@ const IMAGE_PATH_REGEXES = [
   new RegExp(`file:\\/\\/\\/([^\\s)"'\`<>]+\\.${IMG_EXT_PATTERN})`, 'gi'),
   new RegExp(`["'\`]([A-Za-z]:[\\\\/][^"'\`\\r\\n<>|*?]+\\.${IMG_EXT_PATTERN})["'\`]`, 'gi'),
   new RegExp(`([A-Za-z]:[\\\\/][^\\r\\n"'<>|*?]+\\.${IMG_EXT_PATTERN})`, 'gi'),
+  new RegExp(
+    `["'\`](/(?:Users|home|var|private|tmp|Volumes|mnt|opt)/[^"'\`\\r\\n<>|*?]+\\.${IMG_EXT_PATTERN})["'\`]`,
+    'gi'
+  ),
 ];
 
 function tryResolveExistingImage(candidate: string, baseDirs: string[]): string | null {
@@ -505,14 +509,33 @@ export function parseConversation(
   return reader.getDetail(conversationId, workspaceCwd);
 }
 
+function isTooBroadDir(dir: string): boolean {
+  const normalized = path.resolve(dir).replace(/[\\/]+$/, '');
+  const home = path.resolve(os.homedir()).replace(/[\\/]+$/, '');
+  if (!normalized || normalized === '/' || normalized === home) return true;
+  if (normalized === '/Users' || normalized === '/home' || normalized === '/Volumes') return true;
+  if (/^[A-Za-z]:$/.test(normalized)) return true;
+  return false;
+}
+
 function findProjectRoot(filePath: string): string | undefined {
   try {
-    let dir = fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()
-      ? path.resolve(filePath)
-      : path.dirname(path.resolve(filePath));
+    const resolved = path.resolve(filePath);
+    let dir: string;
+    if (fs.existsSync(resolved)) {
+      dir = fs.statSync(resolved).isDirectory() ? resolved : path.dirname(resolved);
+    } else {
+      const parent = path.dirname(resolved);
+      if (fs.existsSync(parent) && fs.statSync(parent).isDirectory()) {
+        dir = parent;
+      } else {
+        return undefined;
+      }
+    }
 
     let current = dir;
     for (let i = 0; i < 6; i++) {
+      if (isTooBroadDir(current)) break;
       if (
         fs.existsSync(path.join(current, '.git')) ||
         fs.existsSync(path.join(current, 'package.json')) ||
@@ -525,7 +548,7 @@ function findProjectRoot(filePath: string): string | undefined {
       if (parent === current) break;
       current = parent;
     }
-    return fs.existsSync(dir) ? dir : undefined;
+    return fs.existsSync(dir) && !isTooBroadDir(dir) ? dir : undefined;
   } catch {
     return undefined;
   }
@@ -536,8 +559,20 @@ function isIgnoredSystemPath(p: string): boolean {
   return (
     lower.includes('/.gemini/') ||
     lower.includes('/.agents/') ||
+    lower.includes('/.freefall-agy-gui/') ||
     lower.includes('/appdata/local/temp/') ||
-    lower.includes('/windows/')
+    lower.includes('/windows/') ||
+    lower.startsWith('/var/folders/') ||
+    lower.startsWith('/private/var/folders/') ||
+    lower.startsWith('/tmp/') ||
+    lower.startsWith('/private/tmp/') ||
+    lower.startsWith('/var/tmp/') ||
+    lower.startsWith('/usr/') ||
+    lower.startsWith('/bin/') ||
+    lower.startsWith('/sbin/') ||
+    lower.startsWith('/system/') ||
+    lower.startsWith('/library/') ||
+    lower.startsWith('/opt/homebrew/')
   );
 }
 
@@ -571,13 +606,14 @@ function detectWorkspaceFromTranscript(transcriptPath: string, fileSize: number)
       }
     }
 
-    // 2. Collect candidate local paths from Path args (handles double-escaped \"D:\\\\...\"!) and file:/// links
+    // 2. Collect candidate local paths from tool Path args and file:/// links (Windows + POSIX)
     const pathCounts = new Map<string, number>();
     const recordCandidate = (raw: string) => {
       const cleaned = raw
         .replace(/\\"/g, '')
         .replace(/\\\\/g, '\\')
         .replace(/#.*$/, '')
+        .replace(/[.,;:]+$/, '')
         .trim();
       const candidate = normalizeLocalPath(cleaned);
       if (isIgnoredSystemPath(candidate)) return;
@@ -587,13 +623,24 @@ function detectWorkspaceFromTranscript(transcriptPath: string, fileSize: number)
       }
     };
 
-    const pathRe = /"Path"\s*:\s*"(?:\\")?([A-Za-z]:[^"\r\n]+?)(?:\\")?"/g;
+    // Windows tool path args (handles double-escaped \"D:\\\\...\"!)
+    const winPathRe =
+      /\\?"(?:Path|AbsolutePath|TargetFile|SearchPath|DirectoryPath|Cwd)\\?"\s*:\s*(?:\\")?"([A-Za-z]:[^"\r\n]+?)"/g;
     let m: RegExpExecArray | null;
-    while ((m = pathRe.exec(sample)) !== null) {
+    while ((m = winPathRe.exec(sample)) !== null) {
       recordCandidate(m[1]);
     }
 
-    const fileUriRe = /file:\/\/\/([A-Za-z]:\/[^"'\\)\s\r\n<>]+)/gi;
+    // POSIX (macOS / Linux) tool path args
+    const posixPathRe =
+      /\\?"(?:Path|AbsolutePath|TargetFile|SearchPath|DirectoryPath|Cwd)\\?"\s*:\s*\\?"(\/[^"\\\r\n]+?)\\?"/g;
+    while ((m = posixPathRe.exec(sample)) !== null) {
+      recordCandidate(m[1]);
+    }
+
+    // file:/// links (both Windows file:///D:/... and POSIX file:///Users/...)
+    const fileUriRe =
+      /file:\/\/\/((?:[A-Za-z]:\/|[^"'\\)\s\r\n<>\/][^"'\\)\s\r\n<>]*\/)[^"'\\)\s\r\n<>]+)/gi;
     while ((m = fileUriRe.exec(sample)) !== null) {
       recordCandidate(`file:///${m[1]}`);
     }
@@ -885,7 +932,7 @@ export class TranscriptWatcher extends EventEmitter {
 
   start(): void {
     if (this.pollTimer) return;
-    this.pollTimer = setInterval(() => this.pollConversations(), 4000);
+    this.pollTimer = setInterval(() => this.pollConversations(), 2000);
     this.activeStatTimer = setInterval(() => this.checkActiveTranscriptStat(), 500);
     this.pollConversations();
   }

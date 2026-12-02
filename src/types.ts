@@ -70,6 +70,7 @@ export interface PtySessionInfo {
   exitCode?: number;
   autoLaunchAgy: boolean;
   resumeConversationId?: string;
+  boundConversationId?: string;
   cols: number;
   rows: number;
   createdAt: string;
