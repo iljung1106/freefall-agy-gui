@@ -49,6 +49,152 @@ function getTranscriptPath(brainDir: string, conversationId: string): string {
   return path.join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
 }
 
+function getFullTranscriptPath(brainDir: string, conversationId: string): string {
+  return path.join(brainDir, conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
+}
+
+function needsFullHydration(entry: RawTranscriptEntry): boolean {
+  if (entry.type !== 'PLANNER_RESPONSE' && entry.type !== 'USER_INPUT') return false;
+  if (!Array.isArray(entry.truncated_fields) || entry.truncated_fields.length === 0) return false;
+  return entry.truncated_fields.some((f) => f === 'content' || f === 'thinking');
+}
+
+/**
+ * Streaming line-offset cursor for transcript_full.jsonl.
+ * Uses native Buffer.indexOf(10) to skip intermediate lines without decoding or JSON-parsing them,
+ * and opens/closes the file descriptor per sync() batch so files are never held locked.
+ */
+class FullTranscriptCursor {
+  private filePath: string;
+  private byteOffset = 0;
+  private lineIndex = 0;
+  private fd: number | null = null;
+  private chunkBuf = Buffer.allocUnsafe(65536);
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+  }
+
+  open(): boolean {
+    if (this.fd !== null) return true;
+    try {
+      this.fd = fs.openSync(this.filePath, 'r');
+      return true;
+    } catch {
+      this.fd = null;
+      return false;
+    }
+  }
+
+  close(): void {
+    if (this.fd !== null) {
+      try {
+        fs.closeSync(this.fd);
+      } catch {
+        // ignore
+      }
+      this.fd = null;
+    }
+  }
+
+  readLineAt(targetLineIdx: number): RawTranscriptEntry | null {
+    if (this.fd === null) return null;
+    if (targetLineIdx < this.lineIndex) {
+      this.byteOffset = 0;
+      this.lineIndex = 0;
+    }
+
+    // 1. Skip forward using fast Buffer.indexOf(0x0a) until lineIndex === targetLineIdx
+    while (this.lineIndex < targetLineIdx) {
+      const bytesRead = fs.readSync(this.fd, this.chunkBuf, 0, this.chunkBuf.length, this.byteOffset);
+      if (bytesRead <= 0) return null;
+      let pos = 0;
+      while (this.lineIndex < targetLineIdx && pos < bytesRead) {
+        const nl = this.chunkBuf.indexOf(10, pos);
+        if (nl === -1 || nl >= bytesRead) {
+          pos = bytesRead;
+          break;
+        }
+        this.lineIndex++;
+        pos = nl + 1;
+      }
+      this.byteOffset += pos;
+    }
+
+    // 2. Read the single target line up to its terminating newline
+    const pieces: Buffer[] = [];
+    let scanOffset = this.byteOffset;
+    const MAX_LINE_BYTES = 16 * 1024 * 1024;
+    let totalBytes = 0;
+
+    while (totalBytes < MAX_LINE_BYTES) {
+      const bytesRead = fs.readSync(this.fd, this.chunkBuf, 0, this.chunkBuf.length, scanOffset);
+      if (bytesRead <= 0) {
+        // Line is not yet newline-terminated (possibly still flushing); retry on next tick
+        return null;
+      }
+      const nl = this.chunkBuf.indexOf(10, 0);
+      if (nl !== -1 && nl < bytesRead) {
+        pieces.push(Buffer.from(this.chunkBuf.subarray(0, nl)));
+        this.byteOffset = scanOffset + nl + 1;
+        this.lineIndex++;
+        const raw = Buffer.concat(pieces).toString('utf8').trim();
+        if (!raw) return null;
+        try {
+          return JSON.parse(raw) as RawTranscriptEntry;
+        } catch {
+          return null;
+        }
+      }
+      pieces.push(Buffer.from(this.chunkBuf.subarray(0, bytesRead)));
+      scanOffset += bytesRead;
+      totalBytes += bytesRead;
+    }
+    return null;
+  }
+
+  hydrate(targetLineIdx: number, entry: RawTranscriptEntry): boolean {
+    if (!this.open()) return false;
+    let candidate = this.readLineAt(targetLineIdx);
+    if (!candidate) return false;
+
+    // Tolerate minor line drift if a stray blank line ever appears
+    let probes = 0;
+    while (
+      entry.step_index !== undefined &&
+      candidate.step_index !== undefined &&
+      candidate.step_index < entry.step_index &&
+      probes < 5
+    ) {
+      const next = this.readLineAt(this.lineIndex);
+      if (!next) break;
+      candidate = next;
+      probes++;
+    }
+
+    if (
+      entry.step_index !== undefined &&
+      candidate.step_index !== undefined &&
+      candidate.step_index !== entry.step_index
+    ) {
+      return false;
+    }
+
+    if (typeof candidate.content === 'string') {
+      entry.content = candidate.content;
+    }
+    if (typeof candidate.thinking === 'string') {
+      entry.thinking = candidate.thinking;
+    }
+    if (Array.isArray(entry.truncated_fields)) {
+      entry.truncated_fields = entry.truncated_fields.filter(
+        (f) => f !== 'content' && f !== 'thinking'
+      );
+    }
+    return true;
+  }
+}
+
 function extractUserRequest(rawContent: string): string {
   const match = rawContent.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
   if (match) {
@@ -312,15 +458,24 @@ function parseEntryLine(
   };
 }
 
+interface PendingHydrationItem {
+  lineIndex: number;
+  arrIndex: number;
+  rawEntry: RawTranscriptEntry;
+}
+
 interface IncrementalState {
   conversationId: string;
   byteOffset: number;
+  compactLineCount: number;
   leftover: string;
   steps: ParsedStep[];
   tokenStats: TokenStats;
   imageMap: Map<string, ArtifactItem>;
   artifacts: ArtifactItem[];
   lastDirMtimeMs: number;
+  fullCursor: FullTranscriptCursor;
+  pendingHydration: PendingHydrationItem[];
 }
 
 class IncrementalConversationReader {
@@ -333,6 +488,10 @@ class IncrementalConversationReader {
 
   reset(): void {
     this.state = null;
+  }
+
+  hasPendingHydration(): boolean {
+    return Boolean(this.state && this.state.pendingHydration.length > 0);
   }
 
   getDetail(conversationId: string, workspaceCwd?: string): ConversationDetail | null {
@@ -376,6 +535,7 @@ class IncrementalConversationReader {
       this.state = {
         conversationId,
         byteOffset: 0,
+        compactLineCount: 0,
         leftover: '',
         steps: [],
         tokenStats: {
@@ -390,12 +550,15 @@ class IncrementalConversationReader {
         imageMap: new Map<string, ArtifactItem>(),
         artifacts: [],
         lastDirMtimeMs: -1,
+        fullCursor: new FullTranscriptCursor(getFullTranscriptPath(this.brainDir, conversationId)),
+        pendingHydration: [],
       };
     }
 
     const st = this.state!;
     const appendedSteps: ParsedStep[] = [];
     const newImages: ArtifactItem[] = [];
+    let hydratedPreviousStep = false;
 
     const registerImage = (imgPath: string) => {
       const key = imgPath.toLowerCase();
@@ -418,44 +581,85 @@ class IncrementalConversationReader {
       }
     };
 
-    // Read ONLY newly appended bytes since st.byteOffset
-    if (stat.size > st.byteOffset) {
-      const bytesToRead = stat.size - st.byteOffset;
-      const buf = Buffer.allocUnsafe(bytesToRead);
-      const fd = fs.openSync(transcriptPath, 'r');
-      try {
-        const bytesRead = fs.readSync(fd, buf, 0, bytesToRead, st.byteOffset);
-        st.byteOffset += bytesRead;
-        const chunkStr = st.leftover + buf.subarray(0, bytesRead).toString('utf8');
-        const endsWithNewline = chunkStr.endsWith('\n');
-        const lines = chunkStr.split(/\r?\n/);
-
-        // Hold back trailing partial line unless file ended with newline
-        if (!endsWithNewline) {
-          st.leftover = lines.pop() ?? '';
-        } else {
-          st.leftover = '';
-        }
-
-        for (let i = 0; i < lines.length; i++) {
-          const trimmed = lines[i].trim();
-          if (!trimmed) continue;
-          try {
-            const entry = JSON.parse(trimmed) as RawTranscriptEntry;
-            const parsed = parseEntryLine(entry, st.steps.length, baseDirs, st.tokenStats);
-            st.steps.push(parsed);
-            appendedSteps.push(parsed);
-            parsed.images.forEach(registerImage);
-          } catch {
-            // If last line was still flushing mid-write, keep in leftover
-            if (i === lines.length - 1) {
-              st.leftover = lines[i];
-            }
+    try {
+      // Retry any previously truncated steps whose full line wasn't flushed yet
+      if (st.pendingHydration.length > 0) {
+        const stillPending: PendingHydrationItem[] = [];
+        for (const item of st.pendingHydration) {
+          if (st.fullCursor.hydrate(item.lineIndex, item.rawEntry)) {
+            const dummyStats: TokenStats = { ...st.tokenStats };
+            const reparsed = parseEntryLine(item.rawEntry, item.arrIndex, baseDirs, dummyStats);
+            st.steps[item.arrIndex] = reparsed;
+            reparsed.images.forEach(registerImage);
+            hydratedPreviousStep = true;
+          } else {
+            stillPending.push(item);
           }
         }
-      } finally {
-        fs.closeSync(fd);
+        st.pendingHydration = stillPending;
       }
+
+      // Read ONLY newly appended bytes since st.byteOffset
+      if (stat.size > st.byteOffset) {
+        const bytesToRead = stat.size - st.byteOffset;
+        const buf = Buffer.allocUnsafe(bytesToRead);
+        const fd = fs.openSync(transcriptPath, 'r');
+        try {
+          const bytesRead = fs.readSync(fd, buf, 0, bytesToRead, st.byteOffset);
+          st.byteOffset += bytesRead;
+          const chunkStr = st.leftover + buf.subarray(0, bytesRead).toString('utf8');
+          const endsWithNewline = chunkStr.endsWith('\n');
+          const lines = chunkStr.split(/\r?\n/);
+
+          // Hold back trailing partial line unless file ended with newline
+          if (!endsWithNewline) {
+            st.leftover = lines.pop() ?? '';
+          } else {
+            st.leftover = '';
+          }
+
+          for (let i = 0; i < lines.length; i++) {
+            const trimmed = lines[i].trim();
+            if (!trimmed) continue;
+            try {
+              const entry = JSON.parse(trimmed) as RawTranscriptEntry;
+              const currentLineIdx = st.compactLineCount;
+              st.compactLineCount++;
+
+              let hydrationPending = false;
+              if (needsFullHydration(entry)) {
+                const ok = st.fullCursor.hydrate(currentLineIdx, entry);
+                if (!ok) {
+                  hydrationPending = true;
+                }
+              }
+
+              const arrIndex = st.steps.length;
+              const parsed = parseEntryLine(entry, arrIndex, baseDirs, st.tokenStats);
+              st.steps.push(parsed);
+              appendedSteps.push(parsed);
+              parsed.images.forEach(registerImage);
+
+              if (hydrationPending) {
+                st.pendingHydration.push({
+                  lineIndex: currentLineIdx,
+                  arrIndex,
+                  rawEntry: entry,
+                });
+              }
+            } catch {
+              // If last line was still flushing mid-write, keep in leftover
+              if (i === lines.length - 1) {
+                st.leftover = lines[i];
+              }
+            }
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    } finally {
+      st.fullCursor.close();
     }
 
     let artifactsChanged = false;
@@ -478,7 +682,7 @@ class IncrementalConversationReader {
       tokenStats: { ...st.tokenStats },
     };
 
-    if (needsFullReset) {
+    if (needsFullReset || hydratedPreviousStep) {
       return { mode: 'full', detail };
     }
 
@@ -1018,7 +1222,15 @@ export class TranscriptWatcher extends EventEmitter {
       } catch {
         // ignore
       }
-      const sig = `${tStat.size}:${tStat.mtimeMs}:${dirMtime}`;
+      let fullSize = 0;
+      if (this.reader.hasPendingHydration()) {
+        try {
+          fullSize = fs.statSync(getFullTranscriptPath(this.brainDir, this.watchedConvId)).size;
+        } catch {
+          // ignore
+        }
+      }
+      const sig = `${tStat.size}:${tStat.mtimeMs}:${dirMtime}:${fullSize}`;
       if (sig !== this.lastActiveFileSig) {
         this.lastActiveFileSig = sig;
         this.syncActiveTranscript();
