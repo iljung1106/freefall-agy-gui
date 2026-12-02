@@ -23,10 +23,15 @@
     "node": ">=20.0.0"
   },
   "type": "module",
+  "bin": {
+    "freefall-agy-gui": "bin/freefall-agy-gui.mjs",
+    "agy-gui": "bin/freefall-agy-gui.mjs"
+  },
   "scripts": {
     "dev": "concurrently -k -n server,web -c cyan,magenta \"tsx watch server/index.ts\" \"vite --configLoader native\"",
     "build": "vite build --configLoader native && tsc -p tsconfig.server.json",
     "start": "node dist-server/index.js",
+    "launch": "node bin/freefall-agy-gui.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit"
   },
   "dependencies": {

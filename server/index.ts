@@ -27,7 +27,10 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const PORT = Number(process.env.PORT || 4173);
 const HOST = '127.0.0.1';
 const BRAIN_DIR = getDefaultBrainDir();
-const DEFAULT_CWD = process.env.AGY_CWD ? path.resolve(process.env.AGY_CWD) : process.cwd();
+const DEFAULT_CWD =
+  process.env.AGY_CWD || process.env.AGY_DEFAULT_CWD
+    ? path.resolve((process.env.AGY_CWD || process.env.AGY_DEFAULT_CWD)!)
+    : process.cwd();
 
 // Local-only security allowlists (blocks CSWSH & DNS Rebinding)
 const ALLOWED_HOSTS = new Set([

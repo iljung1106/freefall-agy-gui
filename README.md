@@ -89,22 +89,28 @@
 git clone https://github.com/iljung1106/freefall-agy-gui.git
 cd freefall-agy-gui
 
-# 2. 의존성 설치
+# 2. 의존성 설치 및 전역 실행 명령 등록
 npm install
+npm link
 
-# 3. 프로덕션 빌드
-npm run build
-
-# 4. 로컬 서버 시작 (기본 http://127.0.0.1:4173)
-npm start
+# 3. 어디서든 한 번에 실행 (미빌드 시 자동 빌드 + 서버 기동 + 브라우저 자동 열기)
+agy-gui
 ```
 
-브라우저에서 `http://127.0.0.1:4173` 을 열거나, 주소창 없는 데스크톱 앱처럼 쓰고 싶다면 Chrome/Edge 앱 모드로 실행할 수 있습니다.
+> `npm link` 없이 저장소 폴더에서 바로 실행하려면 `npm run launch` (또는 수동 빌드 후 `npm run build && npm start`)를 사용할 수 있습니다.
 
-```powershell
-# Windows (Edge 앱 모드 예시)
-msedge --app=http://127.0.0.1:4173
+#### 원커맨드 실행 옵션 (`agy-gui` / `freefall-agy-gui`)
+
+```bash
+agy-gui                     # 현재 폴더를 기본 워크스페이스로 서버 기동 + 브라우저 열기
+agy-gui --app               # 주소창 없는 Chrome/Edge 앱 모드로 열기
+agy-gui --cwd ~             # 기본 시작 폴더 지정
+agy-gui --port 4174         # 포트 지정
+agy-gui --no-open           # 브라우저를 열지 않고 서버만 실행
+agy-gui --rebuild           # 강제 재빌드 후 실행
 ```
+
+이미 `freefall-agy-gui` 서버가 해당 포트에서 실행 중이라면 중복 실행 대신 브라우저만 바로 엽니다.
 
 ### 개발 모드 (HMR)
 
@@ -125,7 +131,7 @@ npm run dev
 | :--- | :--- | :--- |
 | `PORT` | `4173` | 로컬 HTTP/WebSocket 서버 포트 (`127.0.0.1` 전용 바인딩) |
 | `AGY_BRAIN_DIR` | `~/.gemini/antigravity-cli/brain` | `agy` 대화 로그(`transcript.jsonl`) 루트 디렉터리 |
-| `AGY_DEFAULT_CWD` | 현재 실행 디렉터리 (`process.cwd()`) | 새 터미널 탭의 기본 시작 폴더 |
+| `AGY_CWD` / `AGY_DEFAULT_CWD` | 현재 실행 디렉터리 (`process.cwd()`) | 새 터미널 탭의 기본 시작 폴더 |
 | `AGY_COMMAND` | `agy` | 실행할 공식 Antigravity CLI 명령어 |
 | `AGY_AUTO_LAUNCH` | `true` | 새 탭 생성 시 `agy` 자동 실행 여부 (`false`로 설정 시 셸만 실행) |
 
